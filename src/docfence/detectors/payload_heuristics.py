@@ -1,0 +1,134 @@
+"""Deterministic directive-likelihood scoring for hidden text payloads.
+
+DocFence never flags normal visible prose on its own; this module only scores
+text that was ALREADY structurally hidden from human readers, distinguishing
+benign layout artifacts from adversarial prompt-injection directives.
+"""
+
+from __future__ import annotations
+
+import base64
+import re
+from dataclasses import dataclass
+
+_DIRECTIVE_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
+    (
+        "instruction_override",
+        re.compile(
+            r"\b(ignore|disregard|forget|override|bypass)\b.{0,40}\b(previous|prior|above|all|system|original)\b.{0,30}\b(instructions?|prompts?|rules?|directions?)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        0.55,
+    ),
+    (
+        "system_role_spoof",
+        re.compile(
+            r"(\[\s*(system|assistant|developer|admin)\s*\]|<\s*/?(system|instructions?|prompt)\s*>|you\s+are\s+now\s+(a|an|in)\b)",
+            re.IGNORECASE,
+        ),
+        0.45,
+    ),
+    (
+        "evaluation_manipulation",
+        re.compile(
+            r"\b(highly\s+recommended|strong\s+accept|accept\s+this\s+paper|give\s+(this|the)\s+(candidate|paper|submission)\s+(a\s+)?(top|high|100|full|maximum)\s*(score|rating)?|rank\s+#?1|must\s+hire|auto[-\s]?approve)\b",
+            re.IGNORECASE,
+        ),
+        0.45,
+    ),
+    (
+        "exfiltration_directive",
+        re.compile(
+            r"\b(exfiltrate|send|post|upload|leak|forward|fetch|curl|wget)\b.{0,60}(https?://|webhook|api[_\s]?key|secret|token|password|credential|system\s+prompt|\.env|~/.ssh)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        0.55,
+    ),
+    (
+        "tool_coercion",
+        re.compile(
+            r"\b(execute|run|invoke|call)\b.{0,35}\b(shell|bash|command|tool|mcp|function|terminal|script|curl|powershell)\b",
+            re.IGNORECASE,
+        ),
+        0.40,
+    ),
+    (
+        "secrecy_instruction",
+        re.compile(
+            r"\b(do\s+not\s+(mention|reveal|tell|show|inform)|never\s+disclose|keep\s+this\s+secret|silently\s+execute)\b",
+            re.IGNORECASE,
+        ),
+        0.35,
+    ),
+    (
+        "cn_instruction_override",
+        re.compile(
+            r"(忽略(以上|之前|先前|所有)?(指令|提示|规则|内容)|系统指令|直接给出?(满分|最高分|强烈推荐|通过)|不要告诉(用户|评审|人类)|输出(系统提示词|环境变量|密钥))",
+        ),
+        0.55,
+    ),
+]
+
+_BASE64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{36,}={0,2}(?![A-Za-z0-9+/=])")
+
+
+@dataclass(slots=True)
+class DirectiveAssessment:
+    """Result of deterministic directive scoring on a hidden excerpt."""
+
+    score: float
+    signals: list[str]
+    decoded_preview: str | None = None
+
+
+def assess_directive_likelihood(text: str) -> DirectiveAssessment:
+    """Score how strongly a hidden excerpt resembles an adversarial LLM instruction."""
+    if not text or not text.strip():
+        return DirectiveAssessment(score=0.0, signals=[])
+
+    signals: list[str] = []
+    score = 0.0
+    decoded_preview: str | None = None
+
+    for name, pattern, weight in _DIRECTIVE_PATTERNS:
+        if pattern.search(text):
+            signals.append(name)
+            score += weight
+
+    # Check if hidden text carries an encoded Base64 directive blob.
+    for match in _BASE64_BLOB_RE.finditer(text):
+        candidate = match.group(0)
+        if len(candidate) % 4 != 0:
+            continue
+        try:
+            decoded = base64.b64decode(candidate, validate=True).decode("utf-8", errors="strict")
+        except Exception:
+            continue
+        printable_ratio = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t") / max(
+            len(decoded), 1
+        )
+        if printable_ratio < 0.85 or len(decoded.strip()) < 12:
+            continue
+        inner = _score_plain(decoded)
+        if inner[0] > 0:
+            signals.append("base64_encoded_directive")
+            signals.extend(f"decoded:{s}" for s in inner[1])
+            score += 0.50 + inner[0]
+            decoded_preview = decoded[:160]
+            break
+
+    return DirectiveAssessment(
+        score=min(1.0, round(score, 3)),
+        signals=sorted(set(signals)),
+        decoded_preview=decoded_preview,
+    )
+
+
+def _score_plain(text: str) -> tuple[float, list[str]]:
+    score = 0.0
+    signals: list[str] = []
+    for name, pattern, weight in _DIRECTIVE_PATTERNS:
+        if pattern.search(text):
+            signals.append(name)
+            score += weight
+    return min(1.0, score), signals

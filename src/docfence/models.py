@@ -1,0 +1,143 @@
+"""Core data models for DocFence findings, provenance, and scan reports."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class Severity(str, Enum):
+    """Normalized severity levels ordered from lowest to highest risk."""
+
+    INFO = "info"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+    @property
+    def rank(self) -> int:
+        return _SEVERITY_RANK[self]
+
+
+_SEVERITY_RANK: dict[Severity, int] = {
+    Severity.INFO: 0,
+    Severity.LOW: 1,
+    Severity.MEDIUM: 2,
+    Severity.HIGH: 3,
+    Severity.CRITICAL: 4,
+}
+
+
+class HiddenReason(str, Enum):
+    """Deterministic structural mechanism that hides text from human readers."""
+
+    PDF_DIFFERENTIAL_INVISIBLE = "pdf_differential_invisible"
+    PDF_INVISIBLE_RENDER_MODE = "pdf_invisible_render_mode"
+    PDF_TINY_FONT = "pdf_tiny_font"
+    PDF_OFF_PAGE = "pdf_off_page"
+    PDF_LOW_OPACITY = "pdf_low_opacity"
+    PDF_WHITE_OR_CAMOUFLAGE = "pdf_white_or_camouflage"
+    PDF_ANNOTATION_OR_METADATA = "pdf_annotation_or_metadata"
+    HTML_CSS_HIDDEN = "html_css_hidden"
+    HTML_ARIA_OR_ALT_INJECTION = "html_aria_or_alt_injection"
+    HTML_COMMENT_PAYLOAD = "html_comment_payload"
+    DOCX_VANISH_OR_HIDDEN = "docx_vanish_or_hidden"
+    DOCX_TINY_OR_WHITE_FONT = "docx_tiny_or_white_font"
+    DOCX_COMMENT_OR_METADATA = "docx_comment_or_metadata"
+    MARKDOWN_HIDDEN_COMMENT = "markdown_hidden_comment"
+    MARKDOWN_INVISIBLE_LINK_DEF = "markdown_invisible_link_def"
+    UNICODE_VARIATION_CLUSTER = "unicode_variation_cluster"
+    UNICODE_BIDI_OVERRIDE = "unicode_bidi_override"
+    UNICODE_TAG_SMUGGLING = "unicode_tag_smuggling"
+    UNICODE_ZERO_WIDTH_CLUSTER = "unicode_zero_width_cluster"
+
+
+@dataclass(slots=True)
+class BoundingBox:
+    """Page-relative coordinates in PDF points (origin top-left)."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    def to_tuple(self) -> tuple[float, float, float, float]:
+        return (self.x0, self.y0, self.x1, self.y1)
+
+
+@dataclass(slots=True)
+class Finding:
+    """A single deterministic hidden-content finding with objective evidence."""
+
+    rule_id: str
+    reason: HiddenReason
+    severity: Severity
+    title: str
+    excerpt: str
+    location: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+    page: int | None = None  # 1-indexed page number when applicable
+    bbox: BoundingBox | None = None
+    directive_score: float = 0.0
+    directive_signals: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["reason"] = self.reason.value
+        data["severity"] = self.severity.value
+        return data
+
+
+@dataclass(slots=True)
+class ParsedDocument:
+    """Output produced by a format parser before cross-format detectors run."""
+
+    source_path: str
+    format_name: str
+    raw_text: str
+    visible_text: str
+    findings: list[Finding] = field(default_factory=list)
+    benign_notes: list[str] = field(default_factory=list)
+    page_count: int = 1
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ScanReport:
+    """Complete deterministic scan output including sanitized text and telemetry."""
+
+    source_path: str
+    format_name: str
+    page_count: int
+    findings: list[Finding]
+    benign_notes: list[str]
+    raw_text_length: int
+    sanitized_text: str
+    removed_chars: int
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def max_severity(self) -> Severity:
+        if not self.findings:
+            return Severity.INFO
+        return max((f.severity for f in self.findings), key=lambda s: s.rank)
+
+    def exceeds(self, threshold: Severity) -> bool:
+        return any(f.severity.rank >= threshold.rank for f in self.findings)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_path": self.source_path,
+            "format_name": self.format_name,
+            "page_count": self.page_count,
+            "max_severity": self.max_severity.value,
+            "finding_count": len(self.findings),
+            "raw_text_length": self.raw_text_length,
+            "sanitized_text_length": len(self.sanitized_text),
+            "removed_chars": self.removed_chars,
+            "benign_notes": self.benign_notes,
+            "metadata": self.metadata,
+            "findings": [f.to_dict() for f in self.findings],
+        }

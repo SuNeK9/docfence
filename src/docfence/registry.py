@@ -1,0 +1,55 @@
+"""Plugin registry for DocFence parsers and cross-format stealth detectors."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from docfence.detectors import StealthDetector, UnicodeStealthDetector
+from docfence.parsers import (
+    DocumentParser,
+    DocxParser,
+    HtmlParser,
+    MarkdownParser,
+    PdfParser,
+    TextParser,
+)
+
+
+class PluginRegistry:
+    """Extensible registry making community parser/detector contributions plug-and-play."""
+
+    def __init__(self) -> None:
+        self._parsers: list[DocumentParser] = []
+        self._detectors: list[StealthDetector] = []
+
+    def register_parser(self, parser: DocumentParser) -> None:
+        self._parsers.append(parser)
+
+    def register_detector(self, detector: StealthDetector) -> None:
+        self._detectors.append(detector)
+
+    def resolve_parser(self, path: Path) -> DocumentParser:
+        for parser in self._parsers:
+            if parser.supports(path):
+                return parser
+        return TextParser()
+
+    @property
+    def detectors(self) -> list[StealthDetector]:
+        return list(self._detectors)
+
+    @property
+    def parsers(self) -> list[DocumentParser]:
+        return list(self._parsers)
+
+
+def default_registry() -> PluginRegistry:
+    """Build the built-in registry of format parsers and cross-format detectors."""
+    reg = PluginRegistry()
+    reg.register_parser(PdfParser())
+    reg.register_parser(HtmlParser())
+    reg.register_parser(DocxParser())
+    reg.register_parser(MarkdownParser())
+    reg.register_parser(TextParser())
+    reg.register_detector(UnicodeStealthDetector())
+    return reg

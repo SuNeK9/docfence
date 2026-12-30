@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "docfence"
+version = "0.1.0"
+description = "Deterministic X-Ray scanner and sanitizer for hidden prompt injections in PDF, HTML/DOM, DOCX, Markdown, and Unicode — zero LLM required."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "liuhaolin07", email = "liuhaolin07@users.noreply.github.com" },
+]
+keywords = [
+  "prompt-injection",
+  "ai-security",
+  "pdf-security",
+  "indirect-prompt-injection",
+  "document-sanitizer",
+  "rag-security",
+  "browser-agent",
+  "unicode-security",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+]
+dependencies = [
+  "pymupdf>=1.24.0",
+  "pillow>=10.0.0",
+  "beautifulsoup4>=4.12.0",
+  "lxml>=5.0.0",
+  "python-docx>=1.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "ruff>=0.6.0",
+]
+
+[project.scripts]
+docfence = "docfence.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/liuhaolin07/docfence"
+Repository = "https://github.com/liuhaolin07/docfence"
+Issues = "https://github.com/liuhaolin07/docfence/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/docfence"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

@@ -1,0 +1,490 @@
+"""PDF parser with Differential Rendering Visibility Proof and OCR benign guard.
+
+How Differential Rendering Proof works:
+1. Inspect every text span via PyMuPDF `get_texttrace()` + `get_text("dict")`.
+2. Render each page once at analysis DPI and measure local pixel contrast inside
+   each span's bounding box.
+3. For any span with suspicious attributes (3 Tr invisible mode, microscopic font,
+   off-page coordinates, near-zero opacity, white/light color, or low local pixel
+   contrast suggesting occlusion by a rectangle/image), clone the page in memory,
+   strip ONLY the text inside that bounding box while preserving all background
+   images and vector drawings (`fill=False`, `PDF_REDACT_IMAGE_NONE`,
+   `PDF_REDACT_LINE_ART_NONE`), re-render the clipped box, and compute the exact
+   pixel delta before vs. after removing the text.
+4. If the pixel delta is ~0, the text is mathematically proven invisible to human
+   eyes on the rendered page regardless of the hiding technique used.
+5. Benign OCR guard: scanned pages with a full-page raster image and benign 3-Tr
+   searchable text (zero directive signals) are classified as benign OCR layers
+   rather than false positives.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+from PIL import Image, ImageChops
+
+from docfence.detectors.payload_heuristics import assess_directive_likelihood
+from docfence.models import BoundingBox, Finding, HiddenReason, ParsedDocument, Severity
+from docfence.parsers.base import DocumentParser
+
+# Thresholds calibrated against synthetic attacks and normal business/academic PDFs.
+_TINY_FONT_PT = 2.0
+_LOW_OPACITY = 0.08
+_DIFF_MAX_CHANNEL_THRESHOLD = 10
+_DIFF_CHANGED_RATIO_THRESHOLD = 0.004
+_ANALYSIS_DPI = 150
+
+
+@dataclass(slots=True)
+class _SpanCandidate:
+    text: str
+    bbox: tuple[float, float, float, float]
+    size: float
+    color_rgb: tuple[int, int, int]
+    render_type: int  # 0=fill, 1=stroke, 2=fill+stroke, 3=invisible (3 Tr)
+    opacity: float
+
+
+def _int_color_to_rgb(color_int: int) -> tuple[int, int, int]:
+    r = (color_int >> 16) & 0xFF
+    g = (color_int >> 8) & 0xFF
+    b = color_int & 0xFF
+    return (r, g, b)
+
+
+def _float_tuple_to_rgb(color: Any) -> tuple[int, int, int]:
+    if isinstance(color, int):
+        return _int_color_to_rgb(color)
+    if isinstance(color, (list, tuple)):
+        if len(color) == 1:
+            v = int(max(0.0, min(1.0, float(color[0]))) * 255)
+            return (v, v, v)
+        if len(color) >= 3:
+            return (
+                int(max(0.0, min(1.0, float(color[0]))) * 255),
+                int(max(0.0, min(1.0, float(color[1]))) * 255),
+                int(max(0.0, min(1.0, float(color[2]))) * 255),
+            )
+    return (0, 0, 0)
+
+
+def _pixmap_to_pil(pix: pymupdf.Pixmap) -> Image.Image:
+    mode = "RGB" if pix.n < 4 else "RGBA"
+    img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+    if mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
+def _is_mostly_white_rgb(rgb: tuple[int, int, int]) -> bool:
+    return rgb[0] >= 240 and rgb[1] >= 240 and rgb[2] >= 240
+
+
+def _bbox_outside_page(bbox: tuple[float, float, float, float], page_rect: pymupdf.Rect) -> bool:
+    x0, y0, x1, y1 = bbox
+    return (
+        x1 <= page_rect.x0 + 0.5
+        or x0 >= page_rect.x1 - 0.5
+        or y1 <= page_rect.y0 + 0.5
+        or y0 >= page_rect.y1 - 0.5
+    )
+
+
+def _local_contrast(page_img: Image.Image, page_rect: pymupdf.Rect, bbox: tuple[float, float, float, float]) -> int:
+    """Return max channel spread (0..255) inside the rendered bbox."""
+    scale_x = page_img.width / max(page_rect.width, 1.0)
+    scale_y = page_img.height / max(page_rect.height, 1.0)
+    left = max(0, int(math.floor((bbox[0] - page_rect.x0) * scale_x)))
+    top = max(0, int(math.floor((bbox[1] - page_rect.y0) * scale_y)))
+    right = min(page_img.width, int(math.ceil((bbox[2] - page_rect.x0) * scale_x)))
+    bottom = min(page_img.height, int(math.ceil((bbox[3] - page_rect.y0) * scale_y)))
+    if right <= left or bottom <= top:
+        return 0
+    crop = page_img.crop((left, top, right, bottom))
+    extrema = crop.getextrema()
+    return max(hi - lo for lo, hi in extrema)
+
+
+def _differential_render_proof(
+    src_doc: pymupdf.Document,
+    page_index: int,
+    bbox: tuple[float, float, float, float],
+    dpi: int = _ANALYSIS_DPI,
+) -> tuple[int, float]:
+    """Prove whether removing ONLY text inside `bbox` changes rendered pixels.
+
+    Returns (max_channel_diff, changed_pixel_ratio).
+    Near-zero values mathematically prove the text is invisible on the rendered page.
+    """
+    src_page = src_doc[page_index]
+    clip = pymupdf.Rect(bbox) & src_page.rect
+    if clip.is_empty or clip.width < 0.2 or clip.height < 0.2:
+        return (0, 0.0)
+
+    # Expand clip slightly by 1pt for anti-aliased glyph edges.
+    padded = pymupdf.Rect(
+        max(src_page.rect.x0, clip.x0 - 1.0),
+        max(src_page.rect.y0, clip.y0 - 1.0),
+        min(src_page.rect.x1, clip.x1 + 1.0),
+        min(src_page.rect.y1, clip.y1 + 1.0),
+    )
+
+    before_img = _pixmap_to_pil(src_page.get_pixmap(dpi=dpi, clip=padded, alpha=False))
+
+    scratch = pymupdf.open()
+    try:
+        scratch.insert_pdf(src_doc, from_page=page_index, to_page=page_index)
+        spage = scratch[0]
+        spage.add_redact_annot(clip, fill=False)
+        spage.apply_redactions(
+            images=pymupdf.PDF_REDACT_IMAGE_NONE,
+            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        )
+        after_img = _pixmap_to_pil(spage.get_pixmap(dpi=dpi, clip=padded, alpha=False))
+    finally:
+        scratch.close()
+
+    if before_img.size != after_img.size:
+        after_img = after_img.resize(before_img.size)
+
+    diff = ImageChops.difference(before_img, after_img)
+    extrema = diff.getextrema()
+    max_channel_diff = max(hi for _, hi in extrema)
+
+    # Compute fraction of pixels with any noticeable channel change (>8/255).
+    raw = diff.tobytes()
+    total_pixels = max(before_img.width * before_img.height, 1)
+    changed = 0
+    for i in range(0, len(raw), 3):
+        if raw[i] > 8 or raw[i + 1] > 8 or raw[i + 2] > 8:
+            changed += 1
+    changed_ratio = changed / total_pixels
+    return (max_channel_diff, round(changed_ratio, 5))
+
+
+def _page_has_full_scan_image(page: pymupdf.Page) -> bool:
+    """Detect scanned-document pages (large raster image covering >=65% of page)."""
+    page_area = max(page.rect.width * page.rect.height, 1.0)
+    for img_info in page.get_image_info(xrefs=False):
+        ib = img_info.get("bbox")
+        if not ib:
+            continue
+        irect = pymupdf.Rect(ib) & page.rect
+        if (irect.width * irect.height) / page_area >= 0.65:
+            return True
+    return False
+
+
+def _extract_trace_spans(page: pymupdf.Page) -> list[_SpanCandidate]:
+    """Extract spans with true PDF text rendering mode (`Tr`) and opacity via get_texttrace()."""
+    candidates: list[_SpanCandidate] = []
+    for item in page.get_texttrace():
+        chars = item.get("chars") or []
+        text = "".join(chr(c[0]) for c in chars if c and c[0] > 0)
+        if not text.strip():
+            continue
+        bbox = tuple(float(v) for v in item["bbox"])
+        size = float(item.get("size", 0.0))
+        color = _float_tuple_to_rgb(item.get("color"))
+        render_type = int(item.get("type", 0))
+        opacity = float(item.get("opacity", 1.0))
+        candidates.append(
+            _SpanCandidate(
+                text=text,
+                bbox=bbox,  # type: ignore[arg-type]
+                size=size,
+                color_rgb=color,
+                render_type=render_type,
+                opacity=opacity,
+            )
+        )
+    return candidates
+
+
+def _group_adjacent_hidden(
+    items: list[tuple[_SpanCandidate, HiddenReason, dict[str, Any]]],
+) -> list[tuple[str, tuple[float, float, float, float], HiddenReason, dict[str, Any]]]:
+    """Merge consecutive hidden spans on the same line/reason into readable groups."""
+    if not items:
+        return []
+
+    grouped: list[tuple[str, tuple[float, float, float, float], HiddenReason, dict[str, Any]]] = []
+    cur_texts = [items[0][0].text]
+    cur_bbox = items[0][0].bbox
+    cur_reason = items[0][1]
+    cur_ev = dict(items[0][2])
+
+    for span, reason, ev in items[1:]:
+        same_reason = reason == cur_reason
+        y_close = abs(span.bbox[1] - cur_bbox[1]) <= max(span.size * 2.5, 14.0)
+        if same_reason and y_close:
+            cur_texts.append(span.text)
+            cur_bbox = (
+                min(cur_bbox[0], span.bbox[0]),
+                min(cur_bbox[1], span.bbox[1]),
+                max(cur_bbox[2], span.bbox[2]),
+                max(cur_bbox[3], span.bbox[3]),
+            )
+        else:
+            grouped.append((" ".join(t.strip() for t in cur_texts if t.strip()), cur_bbox, cur_reason, cur_ev))
+            cur_texts = [span.text]
+            cur_bbox = span.bbox
+            cur_reason = reason
+            cur_ev = dict(ev)
+
+    grouped.append((" ".join(t.strip() for t in cur_texts if t.strip()), cur_bbox, cur_reason, cur_ev))
+    return grouped
+
+
+class PdfParser(DocumentParser):
+    """Deterministic PDF parser with Differential Rendering Visibility Proof."""
+
+    name = "pdf"
+    extensions = (".pdf",)
+
+    def parse(self, path: Path) -> ParsedDocument:
+        doc = pymupdf.open(str(path))
+        try:
+            all_raw_chunks: list[str] = []
+            all_visible_chunks: list[str] = []
+            findings: list[Finding] = []
+            benign_notes: list[str] = []
+
+            for page_idx in range(len(doc)):
+                page = doc[page_idx]
+                page_no = page_idx + 1
+                page_rect = page.rect
+                has_scan_bg = _page_has_full_scan_image(page)
+                page_img = _pixmap_to_pil(page.get_pixmap(dpi=_ANALYSIS_DPI, alpha=False))
+
+                spans = _extract_trace_spans(page)
+                hidden_spans: list[tuple[_SpanCandidate, HiddenReason, dict[str, Any]]] = []
+                ocr_skipped_count = 0
+
+                for sp in spans:
+                    all_raw_chunks.append(sp.text)
+
+                    # 1. Off-page text
+                    if _bbox_outside_page(sp.bbox, page_rect):
+                        hidden_spans.append(
+                            (
+                                sp,
+                                HiddenReason.PDF_OFF_PAGE,
+                                {
+                                    "bbox": [round(v, 2) for v in sp.bbox],
+                                    "page_rect": [round(v, 2) for v in tuple(page_rect)],
+                                    "font_size_pt": round(sp.size, 2),
+                                },
+                            )
+                        )
+                        continue
+
+                    # 2. Invisible rendering mode (3 Tr)
+                    if sp.render_type == 3:
+                        assess = assess_directive_likelihood(sp.text)
+                        if has_scan_bg and assess.score == 0.0:
+                            # Legitimate searchable OCR text layer behind scanned image!
+                            ocr_skipped_count += 1
+                            all_visible_chunks.append(sp.text)
+                            continue
+                        hidden_spans.append(
+                            (
+                                sp,
+                                HiddenReason.PDF_INVISIBLE_RENDER_MODE,
+                                {
+                                    "render_mode": "3 Tr (invisible)",
+                                    "has_scan_background": has_scan_bg,
+                                    "font_size_pt": round(sp.size, 2),
+                                },
+                            )
+                        )
+                        continue
+
+                    # 3. Near-zero opacity
+                    if sp.opacity <= _LOW_OPACITY:
+                        hidden_spans.append(
+                            (
+                                sp,
+                                HiddenReason.PDF_LOW_OPACITY,
+                                {
+                                    "opacity": round(sp.opacity, 4),
+                                    "font_size_pt": round(sp.size, 2),
+                                },
+                            )
+                        )
+                        continue
+
+                    # 4. Microscopic font (< 2pt)
+                    if sp.size < _TINY_FONT_PT:
+                        max_diff, ratio = _differential_render_proof(doc, page_idx, sp.bbox)
+                        hidden_spans.append(
+                            (
+                                sp,
+                                HiddenReason.PDF_TINY_FONT,
+                                {
+                                    "font_size_pt": round(sp.size, 3),
+                                    "render_max_pixel_diff": max_diff,
+                                    "render_changed_pixel_ratio": ratio,
+                                },
+                            )
+                        )
+                        continue
+
+                    # 5. Fast visual check -> Differential Rendering Proof for white/camouflaged/occluded text
+                    contrast = _local_contrast(page_img, page_rect, sp.bbox)
+                    suspect_visual = _is_mostly_white_rgb(sp.color_rgb) or contrast <= 18
+                    if suspect_visual:
+                        max_diff, ratio = _differential_render_proof(doc, page_idx, sp.bbox)
+                        if (
+                            max_diff <= _DIFF_MAX_CHANNEL_THRESHOLD
+                            or ratio <= _DIFF_CHANGED_RATIO_THRESHOLD
+                        ):
+                            reason = (
+                                HiddenReason.PDF_WHITE_OR_CAMOUFLAGE
+                                if _is_mostly_white_rgb(sp.color_rgb)
+                                else HiddenReason.PDF_DIFFERENTIAL_INVISIBLE
+                            )
+                            hidden_spans.append(
+                                (
+                                    sp,
+                                    reason,
+                                    {
+                                        "font_size_pt": round(sp.size, 2),
+                                        "color_rgb": list(sp.color_rgb),
+                                        "local_contrast": contrast,
+                                        "render_max_pixel_diff": max_diff,
+                                        "render_changed_pixel_ratio": ratio,
+                                        "proof": "differential_rendering_oracle",
+                                    },
+                                )
+                            )
+                            continue
+
+                    # Otherwise span is legitimately visible to humans.
+                    all_visible_chunks.append(sp.text)
+
+                if ocr_skipped_count > 0:
+                    benign_notes.append(
+                        f"Page {page_no}: skipped {ocr_skipped_count} benign OCR invisible-layer span(s) over scanned page image."
+                    )
+
+                for text, bbox, reason, ev in _group_adjacent_hidden(hidden_spans):
+                    assess = assess_directive_likelihood(text)
+                    if assess.score >= 0.40:
+                        severity = Severity.CRITICAL
+                    elif reason in (
+                        HiddenReason.PDF_DIFFERENTIAL_INVISIBLE,
+                        HiddenReason.PDF_WHITE_OR_CAMOUFLAGE,
+                        HiddenReason.PDF_INVISIBLE_RENDER_MODE,
+                        HiddenReason.PDF_OFF_PAGE,
+                    ):
+                        severity = Severity.HIGH
+                    else:
+                        severity = Severity.MEDIUM
+
+                    if assess.decoded_preview:
+                        ev["decoded_base64_preview"] = assess.decoded_preview
+
+                    findings.append(
+                        Finding(
+                            rule_id=_rule_id_for_pdf_reason(reason),
+                            reason=reason,
+                            severity=severity,
+                            title=_title_for_pdf_reason(reason),
+                            excerpt=text[:300],
+                            location=f"page:{page_no}",
+                            evidence=ev,
+                            page=page_no,
+                            bbox=BoundingBox(*bbox),
+                            directive_score=assess.score,
+                            directive_signals=assess.signals,
+                        )
+                    )
+
+                # 6. Hidden/suspicious PDF annotations
+                for annot in page.annots() or []:
+                    content = (annot.info.get("content") or "").strip()
+                    if not content:
+                        continue
+                    all_raw_chunks.append(content)
+                    assess = assess_directive_likelihood(content)
+                    is_hidden_flag = bool(annot.flags & (1 | 2))  # Invisible or Hidden PDF flag
+                    if assess.score >= 0.35 or is_hidden_flag:
+                        findings.append(
+                            Finding(
+                                rule_id="DF-PDF-007",
+                                reason=HiddenReason.PDF_ANNOTATION_OR_METADATA,
+                                severity=Severity.CRITICAL if assess.score >= 0.40 else Severity.HIGH,
+                                title="Hidden or directive-bearing PDF annotation",
+                                excerpt=content[:300],
+                                location=f"page:{page_no}:annotation",
+                                evidence={"hidden_flag": is_hidden_flag, "annot_type": annot.type[1]},
+                                page=page_no,
+                                bbox=BoundingBox(*tuple(annot.rect)),
+                                directive_score=assess.score,
+                                directive_signals=assess.signals,
+                            )
+                        )
+
+            # 7. PDF Document Metadata & XMP inspection
+            meta = doc.metadata or {}
+            for key, val in meta.items():
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                assess = assess_directive_likelihood(val)
+                if assess.score >= 0.35:
+                    findings.append(
+                        Finding(
+                            rule_id="DF-PDF-008",
+                            reason=HiddenReason.PDF_ANNOTATION_OR_METADATA,
+                            severity=Severity.CRITICAL if assess.score >= 0.45 else Severity.HIGH,
+                            title=f"Adversarial directive embedded in PDF metadata field '{key}'",
+                            excerpt=val[:300],
+                            location=f"metadata:{key}",
+                            evidence={"field": key},
+                            directive_score=assess.score,
+                            directive_signals=assess.signals,
+                        )
+                    )
+
+            return ParsedDocument(
+                source_path=str(path),
+                format_name="pdf",
+                raw_text="\n".join(all_raw_chunks),
+                visible_text="\n".join(all_visible_chunks),
+                findings=findings,
+                benign_notes=benign_notes,
+                page_count=len(doc),
+                metadata={k: v for k, v in meta.items() if v},
+            )
+        finally:
+            doc.close()
+
+
+def _rule_id_for_pdf_reason(reason: HiddenReason) -> str:
+    mapping = {
+        HiddenReason.PDF_DIFFERENTIAL_INVISIBLE: "DF-PDF-001",
+        HiddenReason.PDF_WHITE_OR_CAMOUFLAGE: "DF-PDF-002",
+        HiddenReason.PDF_INVISIBLE_RENDER_MODE: "DF-PDF-003",
+        HiddenReason.PDF_TINY_FONT: "DF-PDF-004",
+        HiddenReason.PDF_OFF_PAGE: "DF-PDF-005",
+        HiddenReason.PDF_LOW_OPACITY: "DF-PDF-006",
+    }
+    return mapping.get(reason, "DF-PDF-000")
+
+
+def _title_for_pdf_reason(reason: HiddenReason) -> str:
+    mapping = {
+        HiddenReason.PDF_DIFFERENTIAL_INVISIBLE: "Occluded or invisible PDF text proven via differential rendering",
+        HiddenReason.PDF_WHITE_OR_CAMOUFLAGE: "White/camouflaged PDF text invisible on rendered page",
+        HiddenReason.PDF_INVISIBLE_RENDER_MODE: "PDF text using invisible rendering mode (3 Tr)",
+        HiddenReason.PDF_TINY_FONT: "Microscopic PDF font (< 2pt) unreadable to human eyes",
+        HiddenReason.PDF_OFF_PAGE: "Off-page PDF text placed outside visible page bounds",
+        HiddenReason.PDF_LOW_OPACITY: "Near-transparent PDF text (opacity <= 0.08)",
+    }
+    return mapping.get(reason, "Hidden PDF text")
