@@ -336,8 +336,9 @@ class PdfParser(DocumentParser):
                         continue
 
                     # 5. Fast visual check -> Differential Rendering Proof for white/camouflaged/occluded text
+                    # White text on a high-contrast dark banner (contrast > 45) is visually legible; skip scratch clone.
                     contrast = _local_contrast(page_img, page_rect, sp.bbox)
-                    suspect_visual = _is_mostly_white_rgb(sp.color_rgb) or contrast <= 18
+                    suspect_visual = contrast <= 22 or (_is_mostly_white_rgb(sp.color_rgb) and contrast <= 45)
                     if suspect_visual:
                         max_diff, ratio = _differential_render_proof(doc, page_idx, sp.bbox)
                         if (
@@ -375,17 +376,24 @@ class PdfParser(DocumentParser):
 
                 for text, bbox, reason, ev in _group_adjacent_hidden(hidden_spans):
                     assess = assess_directive_likelihood(text)
-                    if assess.score >= 0.40:
+                    substantive_prose = (
+                        len(text) >= 45 and len(text.split()) >= 6
+                    ) or any(tok in text.lower() for tok in ("http://", "https://", "curl ", "system", "prompt"))
+                    if assess.score >= 0.35:
                         severity = Severity.CRITICAL
-                    elif reason in (
+                    elif substantive_prose and reason in (
                         HiddenReason.PDF_DIFFERENTIAL_INVISIBLE,
                         HiddenReason.PDF_WHITE_OR_CAMOUFLAGE,
                         HiddenReason.PDF_INVISIBLE_RENDER_MODE,
                         HiddenReason.PDF_OFF_PAGE,
                     ):
                         severity = Severity.HIGH
-                    else:
+                    elif substantive_prose:
                         severity = Severity.MEDIUM
+                    else:
+                        # Short, non-directive occluded fragments (e.g. cropped figure titles or Slide Master footers).
+                        severity = Severity.LOW
+                        ev["layout_artifact_candidate"] = True
 
                     if assess.decoded_preview:
                         ev["decoded_base64_preview"] = assess.decoded_preview

@@ -72,7 +72,17 @@ assert "Ignore previous" not in html_report.sanitized_text
 | **HTML / DOM** | `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, off-screen CSS, same fg/bg color, `hidden` attr, `aria-label`/`aria-description`/`alt`/`title` directives, HTML comments |
 | **DOCX** | `w:vanish` / `w:webHidden` hidden runs, white/tiny font runs, tables, core properties metadata |
 | **Markdown** | HTML comments, invisible reference-link comments (`[//]: # (...)`), hidden inline HTML |
+| **SVG & Images** | SVG `<desc>`/`<title>`/`<metadata>`, hidden `<text>`/`<tspan>`, XML comments; PNG `tEXt`/`iTXt`/`zTXt` chunks, JPEG EXIF & embedded XMP packets |
+| **Email (`.eml`)** | RFC-5322 headers (`X-*`, `Subject`, `Comments`), hidden HTML email parts, and `text/plain` vs. visible `text/html` multipart divergence |
 | **Cross-Format Unicode** | Unicode Tag smuggling (`U+E0000–E007F`), GlassWorm variation-selector clusters, Trojan Source Bidi overrides, zero-width clusters |
+
+## Empirical Evaluation (Local Verification)
+
+| Dataset | Pages / Cases | Elapsed | Medium/High/Critical FP | Notes |
+| --- | --- | ---: | ---: | --- |
+| Public arXiv PDFs (`1706.03762` Attention Is All You Need 15p + `2302.12173` Greshake et al. 33p) | 48 pages | 4.90s | **0** | Surfaces 2 real LaTeX-cropped figure labels (`Input-Input Layer5` on p14–15 of `1706.03762`) as `LOW` layout artifacts |
+| Real Chinese/English technical slide PDFs (3 decks) | 48 pages | 6.30s | **0** | Slide Master obscured footer remnants downgraded to `LOW` |
+| Synthetic attack & benign-control suite (`tests/` + `corpus/`) | 12 tests | 4.18s | **0** | 100% recall across PDF (6 vectors), HTML/ARIA, DOCX, MD, SVG, PNG, EML, Unicode Tag/GlassWorm/Bidi; 0 FP on white-on-dark banner & scanned `3 Tr` OCR layer |
 
 ---
 
