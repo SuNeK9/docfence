@@ -9,6 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
+from docfence import __version__
+
 from .cli import main as cli
 
 DOCUMENTS = {
@@ -16,8 +18,10 @@ DOCUMENTS = {
     ".docx",
     ".html",
     ".htm",
+    ".xhtml",
     ".md",
     ".markdown",
+    ".mdx",
     ".txt",
     ".svg",
     ".png",
@@ -28,8 +32,20 @@ DOCUMENTS = {
 }
 
 
+def _is_safe_path(path: Path, root: Path) -> bool:
+    # A relative path's final parent is ``.``. On Windows, ``.`` reports the
+    # checkout symlink itself, which is a valid root after it is resolved.
+    if any(p.is_symlink() for p in (path, *path.parents) if p != Path(".")):
+        return False
+    return root.joinpath(*path.parts) == path.resolve()
+
+
+def _optional_path(value: str) -> Path | None:
+    return Path(value) if value else None
+
+
 def _targets(patterns: str) -> list[Path]:
-    root = Path.cwd()
+    root = Path.cwd().resolve()
     files = set()
     for line in patterns.splitlines():
         pattern = line.strip()
@@ -48,7 +64,7 @@ def _targets(patterns: str) -> list[Path]:
             if path.suffix.lower() not in DOCUMENTS or {".git", ".venv"}.intersection(path.parts):
                 continue
             # A PR can contain symlinks to files outside the checkout.
-            if path.is_file() and path.resolve() == root / path:
+            if path.is_file() and _is_safe_path(path, root):
                 files.add(path)
     return sorted(files)
 
@@ -67,18 +83,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--paths", help="Newline-separated Action targets")
     parser.add_argument("--fail-on", default="")
-    parser.add_argument("--sarif", type=Path)
+    parser.add_argument("--sarif", type=_optional_path)
     parser.add_argument("--html-dir", type=Path)
     parser.add_argument("files", nargs="*", type=Path, help="Literal pre-commit filenames")
     args = parser.parse_args(argv)
+    root = Path.cwd().resolve()
     if args.sarif and any(p.is_symlink() for p in (args.sarif, *args.sarif.parents)):
         parser.error("Refusing to write SARIF through a symlink")
-    files = _targets(args.paths) if args.paths is not None else args.files
+    files = (
+        _targets(args.paths)
+        if args.paths is not None
+        else [path for path in args.files if path.is_file() and _is_safe_path(path, root)]
+    )
     if not files:
         print("DocFence: no matching documents found. Nothing to scan.")
 
     status = 0
-    driver = {"name": "DocFence"}
+    driver = {
+        "name": "DocFence",
+        "version": __version__,
+        "informationUri": "https://github.com/liuhaolin07/docfence",
+    }
     rules = {}
     results = []
     with TemporaryDirectory() as tmp:
@@ -105,9 +130,15 @@ def main(argv: list[str] | None = None) -> int:
             results.extend(run["results"])
 
     if args.sarif:
+        driver["version"] = __version__
+        driver["informationUri"] = "https://github.com/liuhaolin07/docfence"
         driver["rules"] = list(rules.values())
         run = {"tool": {"driver": driver}, "results": results}
-        report = {"version": "2.1.0", "runs": [run]}
+        report = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [run],
+        }
         args.sarif.parent.mkdir(parents=True, exist_ok=True)
         args.sarif.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return status

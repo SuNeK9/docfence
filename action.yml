@@ -30,7 +30,10 @@ runs:
         SARIF_OUTPUT: ${{ inputs.sarif-output }}
         HTML_ARTIFACT: ${{ inputs.html-artifact }}
       run: |
-        args=(--paths="$TARGETS" --fail-on="$FAIL_ON" --sarif="$SARIF_OUTPUT")
+        args=(--paths="$TARGETS" --fail-on="$FAIL_ON")
+        if [[ -n "$SARIF_OUTPUT" ]]; then
+          args+=(--sarif="$SARIF_OUTPUT")
+        fi
         if [[ -n "$HTML_ARTIFACT" ]]; then
           reports=$(mktemp -d "$RUNNER_TEMP/docfence.XXXXXXXX")
           echo "reports=$reports" >> "$GITHUB_OUTPUT"
